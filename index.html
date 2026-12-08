@@ -1552,6 +1552,28 @@
           </div>
         </div>
 
+        <!-- Detection rate selector (heat control) -->
+        <div class="settings-row" id="setting-detection-fps">
+          <div>
+            <div class="settings-row-label">DETECTION RATE</div>
+            <div class="settings-row-desc">Object detections per second — lower runs cooler</div>
+          </div>
+          <div class="settings-segment-group" id="settings-detection-fps-group">
+            <button class="settings-segment-btn" id="settings-detection-fps-3">3 FPS</button>
+            <button class="settings-segment-btn" id="settings-detection-fps-5">5 FPS</button>
+            <button class="settings-segment-btn" id="settings-detection-fps-7">7 FPS</button>
+          </div>
+        </div>
+
+        <!-- Video Recording toggle (heat control) -->
+        <div class="settings-row" id="setting-recording">
+          <div>
+            <div class="settings-row-label">VIDEO RECORDING</div>
+            <div class="settings-row-desc">Rolling dashcam buffer and incident clips — off runs cooler</div>
+          </div>
+          <div class="toggle-switch" id="settings-recording-toggle"></div>
+        </div>
+
         <!-- Lane Detection toggle -->
         <div class="settings-row" id="setting-lane">
           <div>
@@ -1703,7 +1725,13 @@
 
     const INFERENCE_W = 320;
     const INFERENCE_H = 240;
-    const DETECTION_INTERVAL_MS = 150;   // ~6-7 FPS max for ML inference
+    // Low-heat defaults: 5 detections/sec, video recording off, driver monitor off.
+    const DETECTION_FPS_OPTIONS = [3, 5, 7];
+    const DEFAULT_DETECTION_FPS = 5;
+    let detectionFps = getSetting('adas_detection_fps', DEFAULT_DETECTION_FPS);
+    if (!DETECTION_FPS_OPTIONS.includes(detectionFps)) detectionFps = DEFAULT_DETECTION_FPS;
+    let detectionIntervalMs = Math.round(1000 / detectionFps); // max rate for ML inference
+    let videoRecordingEnabled = getSetting('adas_video_recording', false);
     const DRIVER_CHECK_INTERVAL = 45000; // 45s
     const DRIVER_CHECK_DURATION = 3000;  // 3s
     const EAR_THRESHOLD = 0.2;
@@ -1977,7 +2005,7 @@
       lastSpeechTime = now;
       // Expose the most recent critical alert for downstream hooks
       window._lastCriticalAlert = { type, details, timestamp: now };
-      if (window.videoRecorder) window.videoRecorder.lockCurrentChunk(type);
+      if (window.videoRecorder && window.videoRecorder.isRecording) window.videoRecorder.lockCurrentChunk(type);
       // S05: Tag ADAS event on active trip
       if (window.tripLogger && window.tripLogger.currentTrip) {
         window.tripLogger.addEvent('adas', type, lastLat, lastLng, details);
@@ -3502,9 +3530,9 @@
         return;
       }
 
-      // Throttle: skip frames until DETECTION_INTERVAL_MS has elapsed
+      // Throttle: skip frames until detectionIntervalMs has elapsed
       const now = performance.now();
-      if (now - lastDetectionTime < DETECTION_INTERVAL_MS) {
+      if (now - lastDetectionTime < detectionIntervalMs) {
         requestAnimationFrame(adasDetectLoop);
         return;
       }
@@ -3840,6 +3868,19 @@
         console.warn('[SETTINGS] sensitivity segment buttons not found');
       }
       // Lane toggle
+      DETECTION_FPS_OPTIONS.forEach(n => {
+        const btn = document.getElementById('settings-detection-fps-' + n);
+        if (btn) btn.classList.toggle('active', detectionFps === n);
+        else console.warn('[SETTINGS] settings-detection-fps-' + n + ' not found');
+      });
+
+      const recordingToggle = document.getElementById('settings-recording-toggle');
+      if (recordingToggle) {
+        recordingToggle.classList.toggle('active', videoRecordingEnabled);
+      } else {
+        console.warn('[SETTINGS] settings-recording-toggle not found');
+      }
+
       const laneSettingsToggle = document.getElementById('settings-lane-toggle');
       if (laneSettingsToggle) {
         laneSettingsToggle.classList.toggle('active', laneDetectionEnabled);
@@ -3933,6 +3974,34 @@
       console.log('[SETTINGS] adas_driver_monitor changed to', driverMonitorEnabled);
     });
 
+    // Detection rate
+    DETECTION_FPS_OPTIONS.forEach(n => {
+      document.getElementById('settings-detection-fps-' + n).addEventListener('click', () => {
+        detectionFps = n;
+        detectionIntervalMs = Math.round(1000 / detectionFps);
+        setSetting('adas_detection_fps', detectionFps);
+        DETECTION_FPS_OPTIONS.forEach(m => {
+          document.getElementById('settings-detection-fps-' + m).classList.toggle('active', detectionFps === m);
+        });
+        console.log('[SETTINGS] adas_detection_fps changed to', detectionFps);
+      });
+    });
+
+    // Video recording on/off — applies immediately if the camera is running
+    document.getElementById('settings-recording-toggle').addEventListener('click', () => {
+      videoRecordingEnabled = !videoRecordingEnabled;
+      setSetting('adas_video_recording', videoRecordingEnabled);
+      document.getElementById('settings-recording-toggle').classList.toggle('active', videoRecordingEnabled);
+      if (window.videoRecorder) {
+        if (videoRecordingEnabled && isRunning && !window.videoRecorder.isRecording) {
+          window.videoRecorder.start();
+        } else if (!videoRecordingEnabled && window.videoRecorder.isRecording) {
+          window.videoRecorder.stop();
+        }
+      }
+      console.log('[SETTINGS] adas_video_recording changed to', videoRecordingEnabled);
+    });
+
     // Retention Duration
     document.getElementById('settings-retention-select').addEventListener('change', (e) => {
       const val = e.target.value;
@@ -3974,7 +4043,7 @@
         }
         await startCamera(facingMode);
         // Restart recording with new stream
-        if (window.videoRecorder && isRunning) {
+        if (window.videoRecorder && isRunning && videoRecordingEnabled) {
           window.videoRecorder.start();
           console.log('[REC] Camera switch — restarting recorder with new stream');
         }
@@ -4029,8 +4098,8 @@
         }
         adasDetectLoop();
 
-        // Start recording after camera and ADAS are ready
-        if (window.videoRecorder) {
+        // Start recording after camera and ADAS are ready (off by default — see Settings)
+        if (window.videoRecorder && videoRecordingEnabled) {
           window.videoRecorder.start();
         }
         // S05: Start trip logger after DB-dependent components are ready

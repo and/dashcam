@@ -63,7 +63,7 @@ Enable in **Settings → Driver Monitor**.
 
 ### Incident recording
 
-The app maintains a rolling video buffer (10 minutes by default). When a high-danger event is detected, that clip is automatically saved to the **Gallery**.
+Recording is **off by default** to keep the phone cool. Turn it on in **Settings → Video Recording**. When on, the app maintains a rolling video buffer (10 minutes by default), and when a high-danger event is detected, that clip is automatically saved to the **Gallery**.
 
 - **Gallery** (`🎬` button) — browse and play saved incident clips
 - **Trips** (`📍` button) — browse past trips by calendar date; tap a trip to see a GPS map and event log
@@ -90,8 +90,10 @@ Open with the **⚙** button.
 |---------|-------------|
 | **Verbose Mode** | When on, the app narrates every detected object aloud. Off by default — only critical alerts are spoken. |
 | **Sensitivity** | LOW / MED / HIGH. Higher sensitivity detects objects at lower confidence, producing more alerts. |
+| **Detection Rate** | 3 / 5 / 7 object detections per second. Default 5. Lower rates run cooler; higher rates react slightly faster. |
+| **Video Recording** | Enable/disable the rolling dashcam buffer and incident clips. Off by default to reduce heat. |
 | **Lane Detection** | Enable/disable lane departure warnings. |
-| **Driver Monitor** | Enable/disable periodic drowsiness checks. |
+| **Driver Monitor** | Enable/disable periodic drowsiness checks. Off by default. |
 | **Recording Retention** | How long of a rolling buffer to keep (5 – 30 minutes). |
 | **Detection Zones** | Sliders to move the Caution and Danger zone lines. Push them down if your bonnet is triggering false alerts. |
 
