@@ -1761,11 +1761,27 @@
     let nextTrackId = 0;
     const TRACK_MAX_HISTORY = 8;
     const TRACK_MATCH_DIST = 120;
+    // Keep a track alive briefly when the detector misses it, so one dropped
+    // frame does not turn the same object into a "new" one.
+    const TRACK_LOST_GRACE_MS = 1000;
+    // Classes the detector commonly confuses frame-to-frame; a detection may
+    // continue a track of any class in the same group.
+    const TRACK_CLASS_GROUPS = [
+      ['dog', 'cat', 'cow', 'horse', 'sheep'],
+      ['car', 'bus', 'truck'],
+      ['bicycle', 'motorcycle']
+    ];
+    function sameTrackClass(a, b) {
+      if (a === b) return true;
+      return TRACK_CLASS_GROUPS.some(g => g.includes(a) && g.includes(b));
+    }
     // Critical alert state
     let lastCriticalAlert = 0;
-    const CRITICAL_COOLDOWN = 1500; // min ms between critical alerts
+    // An object gets each alert type once; it is repeated only if the same
+    // object is still a threat this long after the last time it was spoken.
+    const OBJECT_REALERT_MS = 10000;
+    let lastCooldownPrune = 0;
     let lastFollowingAlert = 0;
-    const FOLLOWING_COOLDOWN = 3000;
 
     // Quiet-mode: only narrate when explicitly enabled
     let verboseMode = localStorage.getItem('adas_verbose_mode') === 'true';
@@ -2536,11 +2552,26 @@
     }
     window.isAlertWorthy = isAlertWorthy;
 
+    // True if this object has not had this alert yet, or it was long enough ago.
+    function canAlertObject(cooldownKey, now) {
+      const last = alertCooldowns[cooldownKey];
+      return last === undefined || now - last > OBJECT_REALERT_MS;
+    }
+    window.canAlertObject = canAlertObject;
+
     function handleAlerts(zone, scoredDets) {
       const now = performance.now();
       if (!scoredDets || !scoredDets.length) {
         lastSpokenMessage = '';
         return;
+      }
+
+      // Forget cooldowns of objects that are long gone
+      if (now - lastCooldownPrune > 30000) {
+        lastCooldownPrune = now;
+        for (const key of Object.keys(alertCooldowns)) {
+          if (now - alertCooldowns[key] > 60000) delete alertCooldowns[key];
+        }
       }
 
       // Density-aware suppression: >8 objects = dense scene
@@ -2557,7 +2588,7 @@
         const trackId = sd.track.id != null ? String(sd.track.id) : 'global';
         const cooldownKey = trackId + '_crossing';
         if (firedThisFrame.has(cooldownKey)) continue;
-        if (sd.track.crossing && now - (alertCooldowns[cooldownKey] || 0) > CRITICAL_COOLDOWN) {
+        if (sd.track.crossing && canAlertObject(cooldownKey, now)) {
           firedThisFrame.add(cooldownKey);
           fireCriticalAlert('crossing', { class: sd.det.class, direction: sd.track.crossingDir, trackId });
         }
@@ -2574,14 +2605,15 @@
         if (ttc < 1.5) {
           const cooldownKey = trackId + '_ttc_imminent';
           if (firedThisFrame.has(cooldownKey)) continue;
-          if (now - (alertCooldowns[cooldownKey] || 0) > CRITICAL_COOLDOWN) {
+          if (canAlertObject(cooldownKey, now)) {
             firedThisFrame.add(cooldownKey);
             fireCriticalAlert('ttc_imminent', { class: sd.det.class, ttc, trackId });
           }
         } else if (ttc < 3) {
           const cooldownKey = trackId + '_ttc_warning';
           if (firedThisFrame.has(cooldownKey)) continue;
-          if (now - (alertCooldowns[cooldownKey] || 0) > CRITICAL_COOLDOWN) {
+          // No "slow down" for an object that was already told "brake"
+          if (canAlertObject(cooldownKey, now) && canAlertObject(trackId + '_ttc_imminent', now)) {
             firedThisFrame.add(cooldownKey);
             fireCriticalAlert('ttc_warning', { class: sd.det.class, ttc, trackId });
           }
@@ -2600,7 +2632,7 @@
           const trackId = sd.track ? (sd.track.id != null ? String(sd.track.id) : 'global') : 'global';
           const cooldownKey = trackId + '_following_distance';
           if (firedThisFrame.has(cooldownKey)) continue;
-          if (isVehicle && areaRatio > areaThreshold && now - (alertCooldowns[cooldownKey] || 0) > FOLLOWING_COOLDOWN) {
+          if (isVehicle && areaRatio > areaThreshold && canAlertObject(cooldownKey, now)) {
             firedThisFrame.add(cooldownKey);
             fireCriticalAlert('following_distance', { class: sd.det.class, areaRatio, trackId });
           }
@@ -2685,7 +2717,7 @@
 
         for (const [id, track] of Object.entries(trackedObjects)) {
           if (used.has(id)) continue;
-          if (track.class !== det.class) continue;
+          if (!sameTrackClass(track.class, det.class)) continue;
           const last = track.history[track.history.length - 1];
           const dist = Math.hypot(cx - last.cx, cy - last.cy);
           if (dist < bestDist) { bestDist = dist; bestId = id; }
@@ -2698,12 +2730,17 @@
           track.score = det.score;
           track.history.push({ cx, cy, area, time: now });
           if (track.history.length > TRACK_MAX_HISTORY) track.history.shift();
+          track.lastSeen = now;
+          track.coasting = false;
           used.add(bestId);
           newTracked[bestId] = track;
         } else {
           // New track
           const id = 't' + (nextTrackId++);
           newTracked[id] = {
+            id,
+            lastSeen: now,
+            coasting: false,
             class: det.class,
             bbox: det.bbox,
             score: det.score,
@@ -2715,11 +2752,24 @@
         }
       }
 
+      // Tracks with no detection this frame coast for a short grace period:
+      // kept for re-matching, but not drawn, scored or alerted on.
+      for (const [id, track] of Object.entries(trackedObjects)) {
+        if (used.has(id)) continue;
+        if (now - track.lastSeen > TRACK_LOST_GRACE_MS) continue;
+        track.coasting = true;
+        track.ttc = Infinity;
+        track.crossing = false;
+        track.crossingDir = null;
+        newTracked[id] = track;
+      }
+
       trackedObjects = newTracked;
 
       // Compute TTC + crossing for each track
       const CROSSING_CLASSES = ['person', 'dog', 'cat', 'cow', 'horse', 'sheep', 'bicycle'];
       for (const [id, track] of Object.entries(trackedObjects)) {
+        if (track.coasting) continue;
         computeTTC(track, videoW, videoH, dt);
         if (CROSSING_CLASSES.includes(track.class)) {
           detectCrossing(track, videoW, videoH);
@@ -2902,6 +2952,7 @@
 
       // Map tracked objects back to their track IDs
       for (const [trackId, track] of Object.entries(trackedObjects)) {
+        if (track.coasting) continue; // not seen this frame
         const det = { class: track.class, bbox: track.bbox, score: track.score };
         const [bx, by, bw, bh] = track.bbox;
 
